@@ -57,6 +57,7 @@ _build
 **/runs/*
 **/logs/*
 **/recordings/*
+**/datas/*
 
 # Pre-Trained Checkpoints
 /.pretrained_checkpoints/

@@ -1,0 +1,55 @@
+python scripts/skrl/train_viser.py --task Humanoid-AMP-Walk-Direct-v0 --algorithm AMP --num_envs 4096 --headless --record_motion --record_motion_frames 150 --record_motion_env_id 0
+
+python scripts/skrl/play.py --task Humanoid-AMP-Walk-Direct-v0 --algorithm AMP --num_envs 1 --checkpoint logs/skrl/humanoid_amp_walk/2026-11-10_15-25-29_amp_torch/checkpoints/agent_100000.pt
+
+# viser显示
+python scripts/viser_replay.py --logdir logs/skrl --port 8080
+
+# tensorboard
+tensorboard --logdir logs/skrl
+
+# evaluate成功率
+python scripts/skrl/evaluate_skeleton.py \
+  --task Humanoid-AMP-Skeleton-Multi-Walk-Direct \
+  --checkpoint logs/skrl/humanoid_amp_skeleton/humanoid_amp_skeleton_multi_walk/2026-11-22_22-04-43_amp_torch/checkpoints/agent_402400.pt \
+  --seeds 42 43 44 \
+  --episodes 100 \
+  --num_envs 32
+
+
+# exo mappo-AMP
+python scripts/skrl/play.py \
+  --task Exo-Skeleton-MAPPO-Direct \
+  --agent skrl_mappo_amp_cfg_entry_point \
+  --checkpoint logs/skrl/exo_skeleton_mappo/2026-11-30_00-06-09_mappo_amp/checkpoints/agent_402400.pt  \
+  --num_envs 1
+
+python scripts/skrl/train_exo_viser.py \
+  --num_envs 4096  --headless --record_motion --record_motion_env_id 0 \
+  --task Exo-Skeleton-MAPPO-Diffstate-Direct \
+  --record_motion_frames 2400
+
+# DR
+python scripts/skrl/train_exo_viser.py \
+  --task Exo-Skeleton-MAPPO-Diffstate-DR-Direct \
+  --num_envs 4096 \
+  --checkpoint "" \
+  --headless \
+  --record_motion \
+  --record_motion_env_id 0 \
+  --record_motion_frames 2400
+
+# 力矩显式和隐式
+python scripts/skrl/train_viser.py \
+  --task Humanoid-Exo-AMP-Skeleton-Direct \
+  --algorithm AMP --headless --num_envs 4096 \
+  --record_motion \
+  --record_motion_env_id 0 \
+  --record_motion_frames 2400
+
+python scripts/skrl/train_viser.py \
+  --task Humanoid-Exo-Explicit-AMP-Skeleton-Direct \
+  --algorithm AMP --headless --num_envs 4096 \
+  --record_motion \
+  --record_motion_env_id 0 \
+  --record_motion_frames 2400

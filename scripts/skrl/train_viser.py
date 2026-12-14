@@ -22,6 +22,14 @@ parser = argparse.ArgumentParser(description="Train an RL agent with skrl.")
 parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
 parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video (in steps).")
 parser.add_argument("--video_interval", type=int, default=2000, help="Interval between video recordings (in steps).")
+parser.add_argument("--record_motion", action="store_true", help="Save lightweight trajectories after checkpoints (no cameras).")
+parser.add_argument("--record_motion_frames", type=int, default=150, help="Control steps per recording window; poses are saved at up to 30 Hz.")
+parser.add_argument("--record_motion_env_id", type=int, default=0, help="Record only this environment.")
+parser.add_argument(
+    "--record_motion_asset", default="robot",
+    help=("Articulation name in env.scene.articulations; the explicit skeleton exo task also records "
+          "both exoskeletons when selecting robot."),
+)
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument(
@@ -67,6 +75,10 @@ parser.add_argument(
 AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.record_motion and (args_cli.record_motion_frames < 1 or args_cli.record_motion_env_id < 0):
+    parser.error("Motion recording needs positive frames and a nonnegative environment index.")
+if args_cli.record_motion and args_cli.ml_framework != "torch":
+    parser.error("Motion recording currently supports the torch training backend.")
 # always enable cameras to record video
 if args_cli.video:
     args_cli.enable_cameras = True
@@ -128,6 +140,76 @@ if args_cli.agent is None:
 else:
     agent_cfg_entry_point = args_cli.agent
     algorithm = agent_cfg_entry_point.split("_cfg")[0].split("skrl_")[-1].lower()
+
+
+def _attach_exo_amp_tensorboard_logging(agent):
+    """Log exoskeleton task metrics and the actual AMP update rewards."""
+    import torch
+
+    original_record_transition = agent.record_transition
+    agent._exo_env_log_sums = {}
+    agent._exo_env_log_count = 0
+
+    def record_transition(*args, **kwargs):
+        infos = kwargs.get("infos", args[6] if len(args) > 6 else {})
+        for name, values in infos.get("log", {}).items():
+            if isinstance(values, torch.Tensor):
+                mean_value = values.detach().mean()
+                if name in agent._exo_env_log_sums:
+                    agent._exo_env_log_sums[name] = agent._exo_env_log_sums[name] + mean_value
+                else:
+                    agent._exo_env_log_sums[name] = mean_value
+        if agent._exo_env_log_sums:
+            agent._exo_env_log_count += 1
+        return original_record_transition(*args, **kwargs)
+
+    agent.record_transition = record_transition
+
+    original_update = agent._update
+
+    def update(*args, **kwargs):
+        captured = {}
+        discriminator = agent.discriminator
+        original_act = discriminator.act
+
+        def capture_style_logits(*act_args, **act_kwargs):
+            output = original_act(*act_args, **act_kwargs)
+            role = act_kwargs.get("role", act_args[1] if len(act_args) > 1 else None)
+            if role == "discriminator" and not torch.is_grad_enabled() and "logits" not in captured:
+                captured["logits"] = output[0].detach()
+            return output
+
+        discriminator.act = capture_style_logits
+        try:
+            result = original_update(*args, **kwargs)
+        finally:
+            discriminator.act = original_act
+
+        if "logits" in captured:
+            task_rewards = agent.memory.get_tensor_by_name("rewards")
+            style_rewards = -torch.log(
+                torch.clamp(1.0 - torch.sigmoid(captured["logits"]), min=1.0e-4)
+            ) * agent._discriminator_reward_scale
+            style_rewards = style_rewards.reshape_as(task_rewards)
+            combined_rewards = (
+                agent._task_reward_weight * task_rewards
+                + agent._style_reward_weight * style_rewards
+            )
+            agent.track_data("AMP / Task reward", task_rewards.mean().item())
+            agent.track_data("AMP / Style reward", style_rewards.mean().item())
+            agent.track_data("AMP / Combined reward", combined_rewards.mean().item())
+
+        if agent._exo_env_log_count:
+            for name, total in agent._exo_env_log_sums.items():
+                agent.track_data(
+                    f"Info / {name}",
+                    (total / agent._exo_env_log_count).item(),
+                )
+            agent._exo_env_log_sums.clear()
+            agent._exo_env_log_count = 0
+        return result
+
+    agent._update = update
 
 
 @hydra_task_config(args_cli.task, agent_cfg_entry_point)
@@ -216,15 +298,28 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # configure and instantiate the skrl runner
     # https://skrl.readthedocs.io/en/latest/api/utils/runner.html
     runner = Runner(env, agent_cfg)
+    if args_cli.task in {
+        "Humanoid-Exo-AMP-Skeleton-Direct",
+        "Humanoid-Exo-Explicit-AMP-Skeleton-Direct",
+    } and hasattr(runner.agent, "_discriminator_reward_scale"):
+        _attach_exo_amp_tensorboard_logging(runner.agent)
 
     # load checkpoint (if specified)
     if resume_path:
         print(f"[INFO] Loading model checkpoint from: {resume_path}")
         runner.agent.load(resume_path)
+    elif getattr(env_cfg, "human_checkpoint", None):
+        from isaaclab_exo_rl.tasks.direct.humanoid_exo_amp_skeleton.checkpoint_utils import (
+            initialize_from_human_checkpoint,
+        )
+
+        human_checkpoint = retrieve_file_path(env_cfg.human_checkpoint)
+        initialize_from_human_checkpoint(runner.agent, human_checkpoint, action_dim=env_cfg.action_space)
     
 
+
     # -----------------------------
-    # 阶段型权重AMP reward-weight scheduling hook
+    # HY: 阶段型权重AMP reward-weight scheduling hook
     # -----------------------------
     if args_cli.stage:
         agent = runner.agent
@@ -271,11 +366,39 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         print("[INFO] AMP stage schedule not enabled (use --stage to enable)")
 
 
-    # run training
-    runner.run()
 
-    # close the simulator
-    env.close()
+    # Optional standalone replay recorder; keep task and AMP implementations unchanged.
+    recorder = None
+    if args_cli.record_motion and int(os.environ.get("RANK", "0")) == 0:
+        import importlib.util
+        from pathlib import Path
+
+        replay_path = Path(__file__).resolve().parents[1] / "viser_replay.py"
+        spec = importlib.util.spec_from_file_location("isaaclab_standalone_replay", replay_path)
+        replay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(replay)
+        recorder_kwargs = {}
+        if (
+            args_cli.task == "Humanoid-Exo-Explicit-AMP-Skeleton-Direct"
+            and args_cli.record_motion_asset == "robot"
+        ):
+            recorder_kwargs["asset_names"] = ["robot", "exo_r", "exo_l"]
+        recorder = replay.attach_recorder(
+            env, runner.agent, log_dir, args_cli.task,
+            frames=args_cli.record_motion_frames, env_id=args_cli.record_motion_env_id,
+            asset_name=args_cli.record_motion_asset,
+            **recorder_kwargs,
+        )
+
+    # run training and finish any partial clip before closing the simulator
+    try:
+        runner.run()
+    finally:
+        try:
+            if recorder is not None:
+                recorder.close()
+        finally:
+            env.close()
 
 
 if __name__ == "__main__":

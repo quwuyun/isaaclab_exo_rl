@@ -1,3 +1,7 @@
 [build-system]
 requires = ["setuptools", "wheel", "toml"]
 build-backend = "setuptools.build_meta"
+
+# 不导入由于isaacsim查找库，conda环境缺失警告
+[tool.pyright]
+reportMissingImports = "none"
